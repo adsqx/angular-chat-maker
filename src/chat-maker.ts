@@ -1,4 +1,5 @@
 import {fromWorker} from './worker-rows';
+import { mergeHistory } from './history';
 import { inject, untracked, Component, Directive, signal, input, effect, ChangeDetectionStrategy, ContentChild, TemplateRef, ViewEncapsulation, OnDestroy } from '@angular/core';
 import { Subscription } from 'rxjs';
 import { NgTemplateOutlet } from '@angular/common';
@@ -92,21 +93,15 @@ export class ChatMaker implements OnDestroy {
       }
 
       const split = this.splitOnRoleChange();
-      const merged = untracked(() => this.messages()).slice();
-      this.rebuildIndexMap(merged);
+      const merged = mergeHistory(untracked(() => this.messages()), ext);
       for (const row of ext) {
         const key = row?.id == null ? undefined : rowKey(String(row.id), row.role, split);
         if (key !== undefined) {
           this.upsertQueue.delete(key);
           this.workerService.restoreRow(key);
         }
-        const index = key === undefined ? undefined : this.idIndexMap.get(key);
-        if (index !== undefined) merged[index] = row;
-        else {
-          if (key !== undefined) this.idIndexMap.set(key, merged.length);
-          merged.push(row);
-        }
       }
+      this.rebuildIndexMap(merged);
       this.engine.setMessages(merged);
       this.messages.set(merged);
     });
@@ -193,8 +188,8 @@ export class ChatMaker implements OnDestroy {
   private rebuildIndexMap(list: any[]) {
     this.idIndexMap.clear();
     list.forEach((msg, idx) => {
-      if (!msg?.id) return;
-      const key = rowKey(msg.id,msg.role,this.splitOnRoleChange());
+      if (msg?.id == null) return;
+      const key = rowKey(String(msg.id),msg.role,this.splitOnRoleChange());
       this.idIndexMap.set(key, idx);
     });
   }

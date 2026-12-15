@@ -29,6 +29,12 @@ and `data-message-id`. To override the selected path, set
 use this same body. A projected template completely replaces the fallback;
 Angular does not render both.
 
+Each explicit history record gets its own slot, even when two roles share
+an ID. A new history batch updates previous slots by ID, role and occurrence,
+appends new records and leaves unrelated records in place. Pass an empty array
+to clear history. The `splitOnRoleChange` input controls how incoming live
+fragments are grouped, not how many explicit history records are shown.
+
 ## Native Angular templates
 
 Use normal Angular interpolation, conditionals, pipes and component methods.
