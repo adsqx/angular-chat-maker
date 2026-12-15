@@ -1,7 +1,7 @@
 import { Injectable, signal } from '@angular/core';
 import { Subject } from 'rxjs';
 import { SharedMessageRingBufferReader, SharedMessageRingBufferWriter } from './ring';
-import { rowKey, type ChatRow, type FieldPatch } from '@adsq/chat-maker-core/runtime';
+import { type FieldModes, rowKey, type ChatRow, type FieldPatch } from '@adsq/chat-maker-core/runtime';
 import { applyRowPatch, type RowPatch } from './row-patches';
 
 export type WorkerConfig = {
@@ -10,6 +10,7 @@ export type WorkerConfig = {
   contentField?: string | null;
   splitOnRoleChange?: boolean;
   contentMode?: 'delta' | 'snapshot';
+  fieldModes?: FieldModes;
 };
 
 export type FieldDeltaEvent = FieldPatch & {
