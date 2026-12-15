@@ -1,8 +1,12 @@
-import { Component, Directive, signal, input, effect, ChangeDetectionStrategy, ContentChild, TemplateRef, ViewEncapsulation, OnDestroy } from '@angular/core';
-import { bufferTime, filter, animationFrameScheduler, Subscription } from 'rxjs';
+import {fromWorker} from './worker-rows';
+import { mergeHistory } from './history';
+import { inject, untracked, Component, Directive, signal, input, effect, ChangeDetectionStrategy, ContentChild, TemplateRef, ViewEncapsulation, OnDestroy } from '@angular/core';
+import { Subscription } from 'rxjs';
 import { NgTemplateOutlet } from '@angular/common';
 import { ChatService } from './chat-maker.service';
-import { pickPath, mergeStreamed, getIncomingId, getIncomingRole, hasMeaningfulContent, safePayload, preserveRepeatedText } from '@adsq/chat-maker-core/runtime';
+import { MessageFieldDirective } from './message-field';
+import { DEFAULT_MESSAGE_PATH } from '@adsq/chat-maker-core';
+import { pickPath, ChatEngine, rowKey } from '@adsq/chat-maker-core/runtime';
 import { ChatWorkerService, StreamConfig } from './chat-worker.service';
 
 @Directive({
@@ -14,7 +18,7 @@ export class RoleDirective {
 
 @Component({
   selector: 'chat-maker',
-  imports: [NgTemplateOutlet],
+  imports: [NgTemplateOutlet, MessageFieldDirective],
   templateUrl: './chat-maker.html',
   styleUrl: './chat-maker.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -23,6 +27,13 @@ export class RoleDirective {
 })
 export class ChatMaker implements OnDestroy {
   // Zewnętrzna lista wiadomości (np. historia) - mergowana z chunkami
+  readonly chatService = inject(ChatService).openChannel();
+  readonly channel = input<ChatService|null>(null);
+  readonly contentMode = input<'delta'|'snapshot'>('delta');
+  private engine=new ChatEngine();
+  private connected?:ChatService;
+  private frame:number|undefined;
+  private readonly incoming:unknown[]=[];
   externalMessages = input<any[] | null>(null, { alias: 'allMessages' });
   // Lokalny stan wiadomości używany do renderowania
   messages = signal<any[]>([])
@@ -56,84 +67,75 @@ export class ChatMaker implements OnDestroy {
     return pickPath(msg, idKey) ?? msg?.id ?? msg?.message_id ?? _;
   };
 
-  @ContentChild(TemplateRef) template!: TemplateRef<any>;
+  @ContentChild(TemplateRef) template?: TemplateRef<any>;
+  protected readonly defaultMessagePath = DEFAULT_MESSAGE_PATH;
 
   private chunksSub: Subscription | null = null;
   private workerMsgSub: Subscription | null = null;
   private streamEventsSub: Subscription | null = null;
   private upsertQueue = new Map<string, any>();
-  private upsertScheduled = false;
 
-  constructor(private chatService: ChatService, private workerService: ChatWorkerService) {
-    // Merge external messages - tylko nowe wiadomości są dodawane
+
+  constructor(private workerService: ChatWorkerService) {
+    // History is additive across different IDs, but a replacement with
+    // the same identity is a snapshot: removed fields must disappear.
     effect(() => {
       const ext = this.externalMessages();
-      if (ext === null || ext === undefined) return;
-      if (!Array.isArray(ext)) {
+      if (ext == null || ext === this.lastExternalRef) return;
+      this.lastExternalRef = ext;
+      if (!Array.isArray(ext) || !ext.length) {
+        this.clearQueue();
+        this.engine.reset();
         this.messages.set([]);
         this.idIndexMap.clear();
-        this.lastExternalRef = null;
+        untracked(() => this.workerService.reset());
         return;
       }
 
-      // Skip jeśli ta sama referencja
-      if (ext === this.lastExternalRef) return;
-      this.lastExternalRef = ext;
-
-      // FIX: If external is empty array (e.g. session cleared), clear local messages
-      if (ext.length === 0) {
-          this.messages.set([]);
-          this.idIndexMap.clear();
-          // Also reset worker state to ensure clean slate for new session
-          if (this.workerService.isActive()) {
-              this.workerService.reset();
-          }
-          return;
+      const split = this.splitOnRoleChange();
+      const merged = mergeHistory(untracked(() => this.messages()), ext);
+      for (const row of ext) {
+        const key = row?.id == null ? undefined : rowKey(String(row.id), row.role, split);
+        if (key !== undefined) {
+          this.upsertQueue.delete(key);
+          this.workerService.restoreRow(key);
+        }
       }
-
-      // Merge: zachowaj istniejące wiadomości, dodaj nowe z external
-      const current = this.messages();
-      const currentIds = new Set(current.map(m => m?.id).filter(Boolean));
-
-      // Znajdź nowe wiadomości z external których nie ma w current
-      const newFromExternal = ext.filter(m => m?.id && !currentIds.has(m.id));
-
-      if (newFromExternal.length > 0 || current.length === 0) {
-        // Jeśli current pusty - użyj external jako bazy
-        // Jeśli są nowe - dodaj je
-        const merged = current.length === 0
-          ? [...ext]
-          : [...current, ...newFromExternal];
-        this.messages.set(merged);
-        this.rebuildIndexMap(merged);
-      }
+      this.rebuildIndexMap(merged);
+      this.engine.setMessages(merged);
+      this.messages.set(merged);
     });
 
     // Switch between worker-mode and main-thread mode based on input + capability.
-    effect(() => {
+    effect(onCleanup => {
       this.cleanupStreamingSubs();
-
+      const explicit=this.channel(),target=explicit??this.chatService;
+      onCleanup(target.connect(!!explicit));
+      if(this.connected&&this.connected!==target){
+        this.messages.set([]);
+        this.idIndexMap.clear();
+        this.workerService.reset();
+      }
+      this.connected=target;
       const wantWorker = this.useWorker();
       const streamCfg = this.streamConfig();
-      if (!wantWorker && this.workerService.isActive()) {
+      if (!wantWorker && untracked(()=>this.workerService.isActive())) {
         this.workerService.stop();
       }
-      const workerActive = wantWorker && this.workerService.start({
+      const options={
         idField: this.idField(),
         roleField: this.roleField(),
         contentField: this.contentField(),
         splitOnRoleChange: this.splitOnRoleChange(),
-      }, this.transport());
+        contentMode:this.contentMode(),
+      };
+      this.engine=new ChatEngine(options);
+      this.engine.setMessages(untracked(()=>this.messages()));
+      const transport=this.transport();
+      const workerActive=wantWorker&&untracked(()=>this.workerService.start(options,transport));
 
       if (workerActive) {
-        this.workerMsgSub = this.workerService.messageUpserts$
-          .pipe(
-            bufferTime(80, undefined, Number.POSITIVE_INFINITY, animationFrameScheduler),
-            filter((msgs: any[]) => msgs.length > 0)
-          )
-          .subscribe((msgs: any[]) => {
-            msgs.forEach(msg => this.queueWorkerUpsert(msg));
-          });
+        this.workerMsgSub=this.workerService.messageUpserts$.subscribe(msg=>this.queueWorkerUpsert(msg));
 
         // Subscribe to stream events
         this.streamEventsSub = new Subscription();
@@ -162,28 +164,19 @@ export class ChatMaker implements OnDestroy {
 
         // If streamConfig provided, start stream in worker (fetch happens in worker)
         if (streamCfg?.url) {
-          this.workerService.startStream(streamCfg);
+          this.startStream(streamCfg);
         } else {
           // Fallback: chunks come from ChatService, forward to worker
-          this.chunksSub = this.chatService.chunks
-            .pipe(
-              bufferTime(80, undefined, Number.POSITIVE_INFINITY, animationFrameScheduler),
-              filter((buf: any[]) => Array.isArray(buf) && buf.length > 0)
-            )
-            .subscribe((buf: any[]) => {
-              this.workerService.sendChunk(buf);
-            });
+          this.chunksSub=target.chunks.subscribe(chunk=>this.workerService.sendChunk(chunk));
         }
         return;
       }
 
-      // Main-thread fallback
-      this.chunksSub = this.chatService.chunks
-        .pipe(
-          bufferTime(0, undefined, Number.POSITIVE_INFINITY, animationFrameScheduler),
-          filter((buf: any[]) => Array.isArray(buf) && buf.length > 0)
-        )
-        .subscribe((buffer: any[]) => this.processChunkBuffer(buffer));
+      this.chunksSub=target.chunks.subscribe(chunk=>{
+        if(Array.isArray(chunk)){for(const value of chunk)this.incoming.push(value);}
+        else this.incoming.push(chunk);
+        this.schedule();
+      });
     });
   }
 
@@ -195,10 +188,8 @@ export class ChatMaker implements OnDestroy {
   private rebuildIndexMap(list: any[]) {
     this.idIndexMap.clear();
     list.forEach((msg, idx) => {
-      if (!msg?.id) return;
-      const key = this.splitOnRoleChange()
-        ? `${msg.id}::${msg.role ?? ''}`
-        : msg.id;
+      if (msg?.id == null) return;
+      const key = rowKey(String(msg.id),msg.role,this.splitOnRoleChange());
       this.idIndexMap.set(key, idx);
     });
   }
@@ -210,6 +201,7 @@ export class ChatMaker implements OnDestroy {
 
 
   ngOnDestroy(): void {
+    this.chatService.close();
     this.cleanupStreamingSubs();
     this.workerService.stop();
   }
@@ -227,8 +219,7 @@ export class ChatMaker implements OnDestroy {
       this.streamEventsSub.unsubscribe();
       this.streamEventsSub = null;
     }
-    this.upsertQueue.clear();
-    this.upsertScheduled = false;
+    this.clearQueue();
     this.isStreaming.set(false);
     this.currentStreamId.set(null);
   }
@@ -244,7 +235,10 @@ export class ChatMaker implements OnDestroy {
       console.warn('[ChatMaker] Cannot start stream - worker not active');
       return null;
     }
-    return this.workerService.startStream(config);
+    this.clearQueue();
+    const id=this.workerService.startStream(config);
+    if(id)this.currentStreamId.set(id);
+    return id;
   }
 
   /**
@@ -253,6 +247,7 @@ export class ChatMaker implements OnDestroy {
   stopStream(streamId?: string): void {
     const id = streamId || this.currentStreamId();
     if (id) {
+      this.clearQueue();
       this.workerService.stopStream(id);
     }
   }
@@ -261,14 +256,13 @@ export class ChatMaker implements OnDestroy {
    * Stop all active streams
    */
   stopAllStreams(): void {
+    this.clearQueue();
     this.workerService.stopAllStreams();
   }
 
   private queueWorkerUpsert(msg: any): void {
     if (!msg?.id) return;
-    const key = this.splitOnRoleChange()
-      ? `${msg.id}::${msg.role ?? ''}`
-      : msg.id;
+    const key = rowKey(msg.id,msg.role,this.splitOnRoleChange());
 
     const existing = this.upsertQueue.get(key);
     if (existing) {
@@ -279,12 +273,27 @@ export class ChatMaker implements OnDestroy {
        this.upsertQueue.set(key, msg);
     }
 
-    if (this.upsertScheduled) return;
-    this.upsertScheduled = true;
-    requestAnimationFrame(() => {
-      this.upsertScheduled = false;
+    this.schedule();
+  }
+  private clearQueue(){
+    this.incoming.length=0;
+    this.upsertQueue.clear();
+    if(this.frame!==undefined)cancelAnimationFrame(this.frame);
+    this.frame=undefined;
+  }
+  private schedule(){
+    if(this.frame!==undefined)return;
+    const commit=()=>{
+      this.frame=undefined;
+      if(this.incoming.length){
+        const messages=this.engine.feed(this.incoming.splice(0));
+        this.messages.set(messages);
+        this.rebuildIndexMap(messages);
+      }
       this.flushWorkerUpserts();
-    });
+    };
+    if(typeof requestAnimationFrame==='undefined')commit();
+    else this.frame=requestAnimationFrame(commit);
   }
 
   private flushWorkerUpserts(): void {
@@ -294,109 +303,19 @@ export class ChatMaker implements OnDestroy {
       const idx = this.idIndexMap.get(key);
       if (idx === undefined) {
         this.idIndexMap.set(key, list.length);
+        fromWorker(msg);
         list.push(msg);
       } else {
         const updatedMsg = { ...msg };
         if (!updatedMsg.agent && list[idx].agent) {
           updatedMsg.agent = list[idx].agent;
         }
+        fromWorker(updatedMsg);
         list[idx] = updatedMsg;
       }
     }
     this.upsertQueue.clear();
     this.messages.set(list);
-  }
-
-  private processChunkBuffer(buffer: any[]): void {
-    let nextVal = [...(this.messages() || [])];
-    this.rebuildIndexMap(nextVal);
-
-    let currentRole = this.prevoriusRole();
-    let currentMessageId = this.messageId();
-    let currentAgent = null;
-    let pending: any = null;
-
-    const flushPending = (role: any, agent: any) => {
-      if (!pending) return;
-
-      const lookupKey = this.splitOnRoleChange()
-        ? `${currentMessageId}::${role ?? ''}`
-        : currentMessageId;
-
-      if (currentMessageId && this.idIndexMap.has(lookupKey)) {
-        const idx = this.idIndexMap.get(lookupKey)!;
-        const target = nextVal[idx];
-        const merged = preserveRepeatedText(mergeStreamed(target,pending), target,pending,this.contentField());
-        merged.id = currentMessageId;
-        merged.role = role;
-        if (agent) merged.agent = agent;
-        nextVal[idx] = merged;
-      } else {
-        const base = { id: currentMessageId, role: role, agent: agent };
-        const merged = mergeStreamed(base, pending);
-        merged.id = currentMessageId;
-        merged.role = role;
-        if (agent) merged.agent = agent;
-        this.idIndexMap.set(lookupKey, nextVal.length);
-        nextVal.push(merged);
-      }
-      pending = null;
-    };
-
-    for (const raw of buffer) {
-      const value: any = safePayload(raw);
-      if (!value) continue;
-
-      const idKey = this.idField();
-      const roleKey = this.roleField() || 'role';
-      const incomingId = getIncomingId(value, idKey);
-      const incomingRole = getIncomingRole(value, roleKey);
-      const incomingAgent = value.agent;
-
-      const hasContent = hasMeaningfulContent(value, this.contentField());
-
-      if ((incomingRole === 'thinking' || value.type === 'thinking') && !hasContent && !incomingId) {
-        continue;
-      }
-
-      let shouldStartNew = false;
-
-      if (incomingId) {
-        if (currentMessageId !== incomingId) {
-          shouldStartNew = true;
-        } else if (this.splitOnRoleChange() && currentRole !== incomingRole && incomingRole) {
-          shouldStartNew = true;
-        }
-      } else {
-        if (currentRole !== incomingRole || !currentMessageId) {
-          shouldStartNew = true;
-        }
-      }
-
-      if (shouldStartNew) {
-        flushPending(currentRole, currentAgent);
-        currentRole = incomingRole;
-        currentMessageId = incomingId || crypto.randomUUID();
-        currentAgent = incomingAgent;
-
-        this.prevoriusRole.set(currentRole);
-        this.messageId.set(currentMessageId);
-      } else if (incomingRole && incomingRole !== currentRole) {
-        currentRole = incomingRole;
-        this.prevoriusRole.set(currentRole);
-      }
-
-      if (incomingAgent) {
-        currentAgent = incomingAgent;
-      }
-
-      const normalizedValue: any = { ...value, id: incomingId };
-      pending = pending ? preserveRepeatedText(mergeStreamed(pending, normalizedValue),pending,normalizedValue,this.contentField()) : normalizedValue;
-    }
-
-    flushPending(currentRole, currentAgent);
-
-    this.messages.set(nextVal);
   }
 
 }

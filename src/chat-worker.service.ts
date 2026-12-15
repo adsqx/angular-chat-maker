@@ -1,21 +1,22 @@
 import { Injectable, signal } from '@angular/core';
 import { Subject } from 'rxjs';
 import { SharedMessageRingBufferReader, SharedMessageRingBufferWriter } from './ring';
-import type { HtmlOp } from '@adsq/chat-maker-core/runtime';
+import { rowKey, type ChatRow, type FieldPatch } from '@adsq/chat-maker-core/runtime';
+import { applyRowPatch, type RowPatch } from './row-patches';
 
 export type WorkerConfig = {
   idField?: string | null;
   roleField?: string | null;
   contentField?: string | null;
   splitOnRoleChange?: boolean;
+  contentMode?: 'delta' | 'snapshot';
 };
 
-export type FieldDeltaEvent = {
+export type FieldDeltaEvent = FieldPatch & {
   id: string;
   path: string;
-  ops: HtmlOp[];
-  reset?: boolean;
-  complete?: boolean;
+  role?: string;
+  slot?: string;
 };
 
 export type StreamConfig = {
@@ -47,8 +48,15 @@ export class ChatWorkerService {
   private readonly encoder = new TextEncoder();
   private ready = false;
   private pendingChunks: any[] = [];
-  private registeredKeys = new Set<string>();
-  private currentConfig: WorkerConfig | null = null;
+  private readonly registered = new Map<string, {
+    id: string; path: string; role?: string; slot?: string; type: string;
+  }>();
+  private readonly streams = new Set<string>();
+  private sequence = 0;
+  private waiting = 0;
+  private readonly stopping = new Map<string, number>();
+  private resetBeforeStart = false;
+  private lastEnded?: string;
   private commandChain: Promise<void> = Promise.resolve();
   private pmWorker: Worker | null = null;
   private transport: 'ring' | 'postmessage' | 'postmessage-guarded' = 'ring';
@@ -57,7 +65,10 @@ export class ChatWorkerService {
 
   // Existing subjects for Angular consumption
   fieldDeltas$ = new Subject<FieldDeltaEvent>();
-  messageUpserts$ = new Subject<any>();
+  messageUpserts$ = new Subject<ChatRow>();
+  private readonly rows = new Map<string,ChatRow>();
+  private readonly restored = new Set<string>();
+  private split = false;
 
   // Stream events
   streamStarted$ = new Subject<StreamEvent>();
@@ -70,19 +81,37 @@ export class ChatWorkerService {
   }
 
   start(config: WorkerConfig, transport: 'ring' | 'postmessage' | 'postmessage-guarded' = 'ring'): boolean {
-    this.currentConfig = config;
-    if (this.pmWorker && this.active()) {
+    if (this.split !== !!config.splitOnRoleChange) this.rows.clear();
+    this.split = !!config.splitOnRoleChange;
+    if (this.pmWorker) {
       if (this.transport === transport) {
         this.sendCommand('config', config);
         return true;
       }
-      // Transport switched at runtime — tear down and restart with the new one.
+      // A transport change can leave Angular's active signal true by the
+      // next render pass. Re-register mounted slots on the new worker now.
+      const fields = [...this.registered];
       this.stop();
+      for (const [key,field] of fields) this.registered.set(key,field);
     }
     this.transport = transport;
-    if (transport !== 'ring') {
-      return this.startPostMessage(config);
+    const started = transport === 'ring' ? this.startRing() : this.startPostMessage();
+    if (!started) {
+      this.stop();
+      return false;
     }
+    this.active.set(true);
+    this.ready = false;
+    this.sendCommand('reset', null);
+    this.sendCommand('config', config);
+    for (const field of this.registered.values()) this.sendCommand('register', field);
+    if (!this.pmWorker) return false;
+    this.ready = true;
+    this.flushPending();
+    return true;
+  }
+
+  private startRing(): boolean {
     if (!this.canUseWorker()) return false;
 
     try {
@@ -101,22 +130,18 @@ export class ChatWorkerService {
           Atomics.notify(new Int32Array(events, 0, 2), 0);
         },
       };
-      worker.onerror = () => this.handleWorkerError();
-      worker.onmessage = e => { if(e.data?.type === 'ring-error') this.handleWorkerError(); };
+      worker.onerror = worker.onmessageerror = () => {
+        if (worker === this.pmWorker) this.handleWorkerError();
+      };
+      worker.onmessage = e => {
+        if (worker === this.pmWorker && e.data?.type === 'ring-error') this.handleWorkerError();
+      };
       worker.postMessage({commands, events});
       void this.consumeEvents(this.ring.receive, controller.signal);
     } catch {
       this.stop();
       return false;
     }
-
-    this.active.set(true);
-    this.ready = false;
-    this.sendCommand('reset', null);
-    this.sendCommand('config', config);
-    this.ready = true;
-    this.flushPending();
-
     return true;
   }
 
@@ -136,7 +161,7 @@ export class ChatWorkerService {
 
   // postMessage transport: plain Worker, structured clone, no SAB / no JSON
   // serializer. Does not require crossOriginIsolated.
-  private startPostMessage(config: WorkerConfig): boolean {
+  private startPostMessage(): boolean {
     if (typeof Worker === 'undefined') return false;
     try {
       this.pmWorker = this.transport === 'postmessage-guarded' ? new Worker(new URL('./chat-maker.guarded.worker.mjs', import.meta.url), { type: 'module' }) : new Worker(new URL('./chat-maker.pm.worker.mjs', import.meta.url), { type: 'module' });
@@ -145,45 +170,82 @@ export class ChatWorkerService {
       this.active.set(false);
       return false;
     }
-    this.pmWorker.onmessage = (e: MessageEvent) => {
+    const worker = this.pmWorker;
+    worker.onmessage = (e: MessageEvent) => {
+      if (worker !== this.pmWorker) return;
       const msg = e.data;
       if (msg?.event === 'batch' && Array.isArray(msg.data)) {
-        for (const packet of msg.data) if (typeof packet?.event === 'string') this.handleWorkerEvent({type: packet.event, payload: packet.data});
+        for (const packet of msg.data) {
+          if (worker !== this.pmWorker) return;
+          if (typeof packet?.event === 'string') this.handleWorkerEvent({type: packet.event, payload: packet.data});
+        }
       } else if (msg && typeof msg.event === 'string') {
         this.handleWorkerEvent({ type: msg.event, payload: msg.data });
       }
     };
-    this.pmWorker.onerror = () => this.handleWorkerError();
+    worker.onerror = worker.onmessageerror = () => {
+      if (worker === this.pmWorker) this.handleWorkerError();
+    };
 
-    this.active.set(true);
-    this.ready = false;
-    this.sendCommand('reset', null);
-    this.sendCommand('config', config);
-    this.ready = true;
-    this.flushPending();
     return true;
   }
 
+  /** An explicit host snapshot wins over a late result from an in-flight
+   * fetch for the same row. Do not cancel or discard unrelated messages. */
+  restoreRow(key: string): void {
+    if (this.streams.size) this.restored.add(key);
+  }
+
   private handleWorkerEvent(event: { type: string; payload?: any }) {
+    if (event.type === 'barrier') {
+      const {streamId,generation} = event.payload;
+      if (streamId && this.stopping.get(streamId) === generation) this.stopping.delete(streamId);
+      else if (generation === this.waiting) this.waiting = 0;
+      return;
+    }
+    if (this.waiting || !this.pmWorker) return;
+    if (event.type.startsWith('stream_') && this.stopping.has(event.payload?.streamId)) return;
     switch (event.type) {
       case 'field_delta':
-        this.fieldDeltas$.next(event.payload);
+        const {id,path,role,slot} = event.payload;
+        if (this.restored.has(rowKey(id,role,this.split))) return;
+        if (this.registered.has(JSON.stringify([id,path,role,slot]))) this.fieldDeltas$.next(event.payload);
         break;
-      case 'message_upsert':
-        this.messageUpserts$.next(event.payload);
+      case 'message_upsert': {
+        const row: ChatRow = event.payload;
+        const key = rowKey(row.id,row.role,this.split);
+        this.rows.set(key,row);
+        if (this.restored.has(key)) return;
+        this.messageUpserts$.next(row);
         break;
+      }
+      case 'message_patch': {
+        const owner = this.pmWorker;
+        for (const patch of event.payload as RowPatch[]) {
+          if (owner !== this.pmWorker || this.waiting) return;
+          const before = this.rows.get(patch.key);
+          if (!before) continue; // detached generation
+          const row = applyRowPatch(before,patch);
+          this.rows.set(patch.key,row);
+          if (this.restored.has(patch.key)) continue;
+          this.messageUpserts$.next(row);
+        }
+        break;
+      }
       case 'stream_started':
-        this.streamStarted$.next(event.payload);
+        if (this.streams.has(event.payload.streamId)) this.streamStarted$.next(event.payload);
         break;
       case 'stream_ended':
+        if (!this.streams.delete(event.payload.streamId)) return;
+        if (!this.streams.size) this.restored.clear();
+        this.lastEnded = event.payload.streamId;
         this.streamEnded$.next(event.payload);
         break;
       case 'stream_error':
-        this.streamError$.next(event.payload);
+        if (this.streams.has(event.payload.streamId)) this.streamError$.next(event.payload);
         break;
-      case 'stream_stopped':
-        this.streamStopped$.next(event.payload);
-        break;
+      // Stop notifications are synchronous on the host. A delayed acknowledgement
+      // must not mark a subsequent run with the same stream ID as stopped.
     }
   }
 
@@ -191,13 +253,22 @@ export class ChatWorkerService {
     this.active.set(false);
     this.ready = false;
     this.pendingChunks.length = 0;
-    this.registeredKeys.clear();
+    this.registered.clear();
+    this.rows.clear();
+    this.streams.clear();
+    this.restored.clear();
+    this.waiting = 0;
+    this.stopping.clear();
+    this.lastEnded = undefined;
+    this.resetBeforeStart = false;
     this.commandChain = Promise.resolve();
     this.ring?.close();
     this.ring = undefined;
     if (this.pmWorker) {
-      this.pmWorker.terminate();
+      const worker = this.pmWorker;
       this.pmWorker = null;
+      worker.onmessage = worker.onerror = worker.onmessageerror = null;
+      worker.terminate();
     }
   }
 
@@ -225,46 +296,97 @@ export class ChatWorkerService {
     this.sendCommand('chunk', chunk);
   }
 
-  registerField(id: string, path: string, type: 'markdown' | 'text' | 'code' | 'json' = 'markdown'): void {
+  registerField(id: string, path: string, type: 'markdown' | 'text' | 'code' | 'json' = 'markdown',
+                role?: string, slot?: string): void {
     if (!this.active()) return;
-    const key = `${id}::${path}`;
-    if (this.registeredKeys.has(key)) return;
-    this.registeredKeys.add(key);
-    this.sendCommand('register', { id, path, type });
+    const key = JSON.stringify([id,path,role,slot]);
+    if (this.registered.has(key)) return;
+    const field = {id,path,type,role,slot};
+    this.registered.set(key, field);
+    this.sendCommand('register', field);
   }
 
-  unregisterField(id: string, path: string): void {
+  unregisterField(id: string, path: string, role?: string, slot?: string): void {
     if (!this.active()) return;
-    const key = `${id}::${path}`;
-    if (!this.registeredKeys.has(key)) return;
-    this.registeredKeys.delete(key);
-    this.sendCommand('unregister', { id, path });
+    if (this.registered.delete(JSON.stringify([id,path,role,slot]))) {
+      this.sendCommand('unregister', {id,path,role,slot});
+    }
   }
 
-  // ============ STREAM METHODS ============
+  // The worker echoes barriers after preceding commands and buffered events.
+  // Never gate the entire queue when another independent stream is still active.
+  private fence(): void {
+    this.stopping.clear();
+    this.waiting = ++this.sequence;
+    this.sendCommand('barrier', {generation: this.waiting});
+  }
 
   startStream(config: StreamConfig): string {
-    if (!this.active()) {
-      throw new Error('Worker not active');
-    }
+    if (!this.active()) throw new Error('Worker not active');
+    if (!config.url) throw new Error('Missing stream URL');
     const streamId = config.streamId || crypto.randomUUID();
+    if (this.streams.has(streamId)) this.stopStream(streamId);
+    if (!this.streams.size && (this.resetBeforeStart || this.lastEnded === streamId)) this.reset();
+    this.streams.add(streamId);
     this.sendCommand('start_stream', { ...config, streamId });
     return streamId;
   }
 
   stopStream(streamId: string): void {
-    if (!this.active()) return;
-    this.sendCommand('stop_stream', { streamId });
+    if (!this.active() || !this.streams.delete(streamId)) return;
+    this.sendCommand('stop_stream', {streamId});
+    if (this.streams.size === 0) {
+      this.restored.clear();
+      this.resetBeforeStart = true;
+      this.fence();
+    } else {
+      // Only fence this stream's lifecycle acknowledgements, not valid data
+      // queued by unrelated streams sharing the port.
+      const generation = ++this.sequence;
+      this.stopping.set(streamId, generation);
+      this.sendCommand('barrier', {streamId,generation});
+    }
+    this.streamStopped$.next({streamId,reason:'aborted'});
   }
 
   stopAllStreams(): void {
-    if (!this.active()) return;
+    if (!this.active() || !this.streams.size) return;
+    const ids = [...this.streams];
+    this.streams.clear();
+    this.restored.clear();
     this.sendCommand('stop_all_streams', null);
+    this.resetBeforeStart = true;
+    this.fence();
+    for (const streamId of ids) this.streamStopped$.next({streamId});
   }
 
   reset(): void {
     if (!this.active()) return;
+    const ids = [...this.streams];
+    this.streams.clear();
+    this.restored.clear();
+    this.lastEnded = undefined;
+    this.resetBeforeStart = false;
+    this.pendingChunks.length = 0;
+    this.rows.clear();
     this.sendCommand('reset', null);
+    this.fence();
+    // The pre-barrier reset events emitted by the worker are intentionally
+    // dropped with older packets, so reset each mounted slot locally now.
+    for (const {id,path,role,slot} of [...this.registered.values()]) {
+      this.fieldDeltas$.next({id,path,role,slot,ops:[],reset:true});
+    }
+    for (const streamId of ids) this.streamStopped$.next({streamId});
+  }
+
+  ngOnDestroy(): void {
+    this.stop();
+    this.fieldDeltas$.complete();
+    this.messageUpserts$.complete();
+    this.streamStarted$.complete();
+    this.streamEnded$.complete();
+    this.streamError$.complete();
+    this.streamStopped$.complete();
   }
 
   private flushPending(): void {
@@ -288,6 +410,8 @@ export class ChatWorkerService {
   }
 
   private handleWorkerError(): void {
+    const ids = [...this.streams];
     this.stop();
+    for (const streamId of ids) this.streamError$.next({streamId,error:'Chat Worker failed'});
   }
 }
