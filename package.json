@@ -1,0 +1,39 @@
+{
+  "name": "@adsq/chat-maker-angular",
+  "description": "Angular projected chat messages, incremental field rendering and opt-in Worker streams",
+  "version": "0.0.0-stream.10",
+  "type": "module",
+  "files": ["dist/fesm2022/*.mjs", "dist/index.d.ts", "dist/stream/index.d.ts", "README.md"],
+  "sideEffects": ["./dist/fesm2022/*.worker.mjs"],
+  "exports": {
+    ".": {"types":"./dist/index.d.ts","default":"./dist/fesm2022/adsq-chat-maker-angular.mjs"},
+    "./stream": {"types":"./dist/stream/index.d.ts","default":"./dist/fesm2022/adsq-chat-maker-angular-stream.mjs"},
+    "./chat-maker.worker.mjs": "./dist/fesm2022/chat-maker.worker.mjs",
+    "./chat-maker.pm.worker.mjs": "./dist/fesm2022/chat-maker.pm.worker.mjs",
+    "./chat-maker.guarded.worker.mjs": "./dist/fesm2022/chat-maker.guarded.worker.mjs",
+    "./package.json": {"default":"./package.json"}
+  },
+  "scripts": {
+    "prepare": "npm run build",
+    "build": "ng-packagr -p ng-package.json -c tsconfig.json && tsc -p tsconfig.worker.json && node scripts/workers.mjs",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "peerDependencies": {
+    "@adsq/chat-maker-core": "0.0.0-stream.10",
+    "@angular/common": ">=20.3.0 <21",
+    "@angular/core": ">=20.3.0 <21",
+    "rxjs": "^7.8.2"
+  },
+  "dependencies": {"tslib": "^2.8.1"},
+  "devDependencies": {
+    "@adsq/chat-maker-core": "git+https://github.com/adsqx/chat-maker-core.git#ba6c49b1204f32d519309cb23210a271b78188a8",
+    "@angular/common": "20.3.26",
+    "@angular/core": "20.3.26",
+    "@angular/compiler": "20.3.26",
+    "@angular/compiler-cli": "20.3.26",
+    "esbuild": "0.25.12",
+    "ng-packagr": "20.3.2",
+    "rxjs": "7.8.2",
+    "typescript": "5.8.3"
+  }
+}

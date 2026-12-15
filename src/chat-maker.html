@@ -1,0 +1,5 @@
+@for(message of viewMessages(); track $index) {
+  <div class="chat-message" [attr.data-message-id]="trackById($index, message)" [attr.data-role]="roleValue(message)">
+    <ng-container *ngTemplateOutlet="template; context: {$implicit: message}"></ng-container>
+  </div>
+}

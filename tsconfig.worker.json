@@ -1,0 +1,1 @@
+{"extends":"./tsconfig.json","compilerOptions":{"noEmit":true},"files":["src/worker/chat-maker.worker.ts","src/worker/chat-maker.pm.worker.ts","src/worker/chat-maker.guarded.worker.ts"]}
