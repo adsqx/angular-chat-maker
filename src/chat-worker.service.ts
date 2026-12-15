@@ -1,7 +1,8 @@
 import { Injectable, signal } from '@angular/core';
 import { Subject } from 'rxjs';
 import { SharedMessageRingBufferReader, SharedMessageRingBufferWriter } from './ring';
-import type { HtmlOp } from '@adsq/chat-maker-core/runtime';
+import { rowKey, type ChatRow, type FieldPatch } from '@adsq/chat-maker-core/runtime';
+import { applyRowPatch, type RowPatch } from './row-patches';
 
 export type WorkerConfig = {
   idField?: string | null;
@@ -11,14 +12,11 @@ export type WorkerConfig = {
   contentMode?: 'delta' | 'snapshot';
 };
 
-export type FieldDeltaEvent = {
+export type FieldDeltaEvent = FieldPatch & {
   id: string;
   path: string;
   role?: string;
   slot?: string;
-  ops: HtmlOp[];
-  reset?: boolean;
-  complete?: boolean;
 };
 
 export type StreamConfig = {
@@ -67,7 +65,10 @@ export class ChatWorkerService {
 
   // Existing subjects for Angular consumption
   fieldDeltas$ = new Subject<FieldDeltaEvent>();
-  messageUpserts$ = new Subject<any>();
+  messageUpserts$ = new Subject<ChatRow>();
+  private readonly rows = new Map<string,ChatRow>();
+  private readonly restored = new Set<string>();
+  private split = false;
 
   // Stream events
   streamStarted$ = new Subject<StreamEvent>();
@@ -80,6 +81,8 @@ export class ChatWorkerService {
   }
 
   start(config: WorkerConfig, transport: 'ring' | 'postmessage' | 'postmessage-guarded' = 'ring'): boolean {
+    if (this.split !== !!config.splitOnRoleChange) this.rows.clear();
+    this.split = !!config.splitOnRoleChange;
     if (this.pmWorker) {
       if (this.transport === transport) {
         this.sendCommand('config', config);
@@ -187,6 +190,12 @@ export class ChatWorkerService {
     return true;
   }
 
+  /** An explicit host snapshot wins over a late result from an in-flight
+   * fetch for the same row. Do not cancel or discard unrelated messages. */
+  restoreRow(key: string): void {
+    if (this.streams.size) this.restored.add(key);
+  }
+
   private handleWorkerEvent(event: { type: string; payload?: any }) {
     if (event.type === 'barrier') {
       const {streamId,generation} = event.payload;
@@ -199,16 +208,36 @@ export class ChatWorkerService {
     switch (event.type) {
       case 'field_delta':
         const {id,path,role,slot} = event.payload;
+        if (this.restored.has(rowKey(id,role,this.split))) return;
         if (this.registered.has(JSON.stringify([id,path,role,slot]))) this.fieldDeltas$.next(event.payload);
         break;
-      case 'message_upsert':
-        this.messageUpserts$.next(event.payload);
+      case 'message_upsert': {
+        const row: ChatRow = event.payload;
+        const key = rowKey(row.id,row.role,this.split);
+        this.rows.set(key,row);
+        if (this.restored.has(key)) return;
+        this.messageUpserts$.next(row);
         break;
+      }
+      case 'message_patch': {
+        const owner = this.pmWorker;
+        for (const patch of event.payload as RowPatch[]) {
+          if (owner !== this.pmWorker || this.waiting) return;
+          const before = this.rows.get(patch.key);
+          if (!before) continue; // detached generation
+          const row = applyRowPatch(before,patch);
+          this.rows.set(patch.key,row);
+          if (this.restored.has(patch.key)) continue;
+          this.messageUpserts$.next(row);
+        }
+        break;
+      }
       case 'stream_started':
         if (this.streams.has(event.payload.streamId)) this.streamStarted$.next(event.payload);
         break;
       case 'stream_ended':
         if (!this.streams.delete(event.payload.streamId)) return;
+        if (!this.streams.size) this.restored.clear();
         this.lastEnded = event.payload.streamId;
         this.streamEnded$.next(event.payload);
         break;
@@ -225,7 +254,9 @@ export class ChatWorkerService {
     this.ready = false;
     this.pendingChunks.length = 0;
     this.registered.clear();
+    this.rows.clear();
     this.streams.clear();
+    this.restored.clear();
     this.waiting = 0;
     this.stopping.clear();
     this.lastEnded = undefined;
@@ -305,6 +336,7 @@ export class ChatWorkerService {
     if (!this.active() || !this.streams.delete(streamId)) return;
     this.sendCommand('stop_stream', {streamId});
     if (this.streams.size === 0) {
+      this.restored.clear();
       this.resetBeforeStart = true;
       this.fence();
     } else {
@@ -321,6 +353,7 @@ export class ChatWorkerService {
     if (!this.active() || !this.streams.size) return;
     const ids = [...this.streams];
     this.streams.clear();
+    this.restored.clear();
     this.sendCommand('stop_all_streams', null);
     this.resetBeforeStart = true;
     this.fence();
@@ -331,9 +364,11 @@ export class ChatWorkerService {
     if (!this.active()) return;
     const ids = [...this.streams];
     this.streams.clear();
+    this.restored.clear();
     this.lastEnded = undefined;
     this.resetBeforeStart = false;
     this.pendingChunks.length = 0;
+    this.rows.clear();
     this.sendCommand('reset', null);
     this.fence();
     // The pre-barrier reset events emitted by the worker are intentionally

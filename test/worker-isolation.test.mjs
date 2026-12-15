@@ -100,3 +100,37 @@ test('aborting one stream preserves other streams and teardown stops a batch mid
   assert.equal(port.onmessage,null);
   assert.equal(service.isActive(),false);
 });
+
+test('native patches share untouched fields and an old generation cannot edit a new row', async t => {
+  const {projectRow} = await import('./row-patches.mjs');
+  const {service,port} = setup(t);
+  const original = {id:'m',role:'assistant',content:'first',stable:{nested:1}};
+  const updated = {...original,content:'first!'};
+  const patch = projectRow('m',original,updated);
+  const seen = [];
+  service.messageUpserts$.subscribe(row => seen.push(row));
+  service.startStream({url:'/first',streamId:'id'});
+  port.emit('message_upsert',original);
+  port.emit('message_patch',[patch]);
+  assert.equal(seen[1].content,'first!');
+  assert.equal(seen[1].stable,original.stable);
+  service.startStream({url:'/second',streamId:'id'});
+  port.emit('message_patch',[patch]);
+  port.emit('barrier',port.commands.filter(c=>c.type==='barrier').at(-1).payload);
+  port.emit('message_patch',[patch]); // no matching baseline after reset
+  port.emit('message_upsert',{...original,content:'second'});
+  assert.deepEqual(seen.map(row=>row.content),['first','first!','second']);
+});
+
+test('externally restored host snapshots ignore late network data only for matching rows', t => {
+  const {service,port}=setup(t);
+  const seen=[];
+  service.messageUpserts$.subscribe(row => seen.push(row.id));
+  service.startStream({url:'/first',streamId:'id'});
+  port.emit('message_upsert',{id:'m',role:'assistant'});
+  service.restoreRow('m');
+  port.emit('message_patch',[{key:'m',change:['object',[['content',['set','late']]],[]]}]);
+  port.emit('message_upsert',{id:'other',role:'assistant'});
+  port.emit('stream_ended',{streamId:'id'});
+  assert.deepEqual(seen,['m','other']);
+});

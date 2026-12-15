@@ -7,43 +7,77 @@ Standalone Angular 20.3 components and stream controllers. Your application owns
 Use a project with Angular Core and Common 20.3.x and RxJS 7.8.2. Install both packages at the application root; replace ANGULAR_COMMIT with a reviewed revision of this repository. Git installs build from source via the prepare script. This does not assume either package is on the npm registry.
 
 ```sh
-npm install 'git+https://github.com/adsqx/chat-maker-core.git#235374e079e16e6086803ef0ad5a4fd17012de55' \
+npm install 'git+https://github.com/adsqx/chat-maker-core.git#133421ec74cfea2bbe41b5127271d478c73c7ddf' \
             'git+https://github.com/adsqx/angular-chat-maker.git#ANGULAR_COMMIT'
 ```
 
-Core 0.0.0-stream.11, Angular and RxJS are peers. The application supplies one compatible copy of each. Use an Angular-compatible Node version (tested on Node 24), npm and Git. Allow the builds of the packages you trust.
+Core 0.0.0-stream.12, Angular and RxJS are peers. The application supplies one compatible copy of each. Use an Angular-compatible Node version (tested on Node 24), npm and Git. Allow the builds of the packages you trust.
 
-## Project a message template
+## Built-in message body
+
+Import only `ChatMaker`. No projected template or directive import is required:
+
+```html
+<chat-maker [allMessages]="history" />
+```
+
+For example, set `history = [{id: 'm', role: 'assistant', content: '**Hello**', complete: true}]`.
+The default body uses Core's shared answer selector and the same incremental
+Markdown renderer as a template-owned field. Each row exposes `data-role`
+and `data-message-id`. To override the selected path, set
+`contentField="parts[0].body.text"`. Live service chunks and Worker fetch
+use this same body. A projected template completely replaces the fallback;
+Angular does not render both.
+
+## Native Angular templates
+
+Use normal Angular interpolation, conditionals, pipes and component methods.
+No field directive is required. The same template works with main-thread
+chunks and with Worker fetch. For the latter, serve the selected Worker
+asset as described below.
 
 ```ts
-import { Component, inject } from '@angular/core';
-import { ChatMaker, ChatService, MessageFieldDirective } from '@adsq/chat-maker-angular';
+import { Component } from '@angular/core';
+import { ChatMaker, type StreamConfig } from '@adsq/chat-maker-angular';
 
 @Component({
   selector: 'answer-list',
-  imports: [ChatMaker, MessageFieldDirective],
+  imports: [ChatMaker],
   template: `
-    <button (click)="show()">Add message</button>
-    <chat-maker idField="id" contentField="content">
+    <chat-maker [useWorker]="true" transport="postmessage-guarded"
+                idField="id" [streamConfig]="request">
       <ng-template let-message>
-        <div [messageField]="message" path="content || args"
-             [complete]="message.complete"></div>
+        <span>{{ message.key?.key2?.key3 }}</span>
+        @if (message.flags?.hot) {
+          <strong>{{ label(message.parts?.[0]?.body?.text) }}</strong>
+        }
+        @if (message.complete) { <small>Done</small> }
       </ng-template>
     </chat-maker>
   `
 })
 export class AnswerList {
-  private chat = inject(ChatService);
-  show() {
-    this.chat.addChunk({
-      id: crypto.randomUUID(), role: 'assistant',
-      content: '**Hello**', complete: true
-    });
-  }
+  readonly request: StreamConfig = {url: '/api/chat', method: 'GET', protocol: 'ndjson'};
+  label(text?: string) { return text?.toUpperCase() ?? ''; }
 }
 ```
 
-Send deltas with the same string ID to update a message. Use distinct IDs for different messages. Bind a new array to `[allMessages]` to merge history, or an empty array to clear the list. Use developer-controlled field paths and one empty host per field. Do not assign provider HTML directly to the DOM.
+With a Worker the first record for each message is sent immediately. The Worker
+coalesces later changes for about 16 ms, or flushes at completion. Growing
+strings send suffixes; corrections replace the affected value. Nested arrays
+and records reuse unchanged host branches. Angular renders through its normal
+change detection cycle; several tokens can appear in one paint. The list
+continues to own the row template and retains its DOM between updates.
+For cumulative snapshots set `contentMode="snapshot"`; the default expects
+deltas. Use `[splitOnRoleChange]="true"` when roles share an ID.
+
+This API exposes the initial record and its subsequent changes to the host,
+including fields no current binding reads. It cannot infer a safe projection
+from arbitrary Angular expressions. Only serve records the client is permitted
+to receive. For a strict selected-fields-only boundary, use
+`injectTemplateStream` with dedicated slots. Do not mix fetch producers.
+
+Send deltas with the same string ID to update a message. Use distinct IDs for different messages. A new `[allMessages]` array adds unseen messages and replaces records with matching IDs (and roles when split). Omitted fields on a replacement disappear. An empty array clears the list. Use developer-controlled field paths and one empty host per field. Do not assign provider HTML directly to the DOM.
 
 Chats are isolated per mounted list. For two simultaneous lists, create two channels with `inject(ChatService).openChannel()`, pass one per list via `[channel]`, and call `channel.addChunk(value)` or `chunks(value,channel)`. Close caller-owned channels on teardown. An ambiguous untargeted write returns false instead of broadcasting. See [migration and isolation](docs/ISOLATION.md). The default projected list subscribes to chunks on the main thread and does not create a Worker. The list's `streamConfig` input is for Worker fetch only: enable `[useWorker]="true"`, set a transport, and bind a stable config such as `{url: '/api/chat', method: 'GET', protocol: 'ndjson'}`. Without a config it forwards service chunks instead. If Worker startup is unsupported the list subscribes to service chunks; it does not replay a failed request on the main thread.
 
@@ -91,4 +125,11 @@ Run `npm install` and `npm test` from the repository root. Tests build the Angul
 
 Both MessageField and /stream use Chat Maker Core's FieldCodec and SafeDomOps. The framework owns the surrounding template. Pass a path such as `key.key2.key3`, `{{key.key2.key3}}` or `{{items[0].label || title}}`; only data paths are accepted, not executable expressions. Changing the selected path resets that field. Use the same ID for successive fragments. Identical adjacent text deltas append twice; set contentMode to snapshot when each incoming value replaces the preceding field. A correction does not rebuild surrounding rows. Restored records should include complete: true if no more text is expected. Host render callbacks remain the application's responsibility.
 
-In Angular templates bind a path variable using `[path]="fieldPath"` so Angular does not consume any braces in the selector. A native interpolation such as `{{message.key.key2.key3}}` reads the host record, not an incremental field subscription. The projected-list Worker sends whole host records on creation and completion for compatibility with arbitrary templates; it sends field operations between them. Use `[messageField]` for live field updates inside those templates. For a strict selected-fields-only Worker boundary, use `injectTemplateStream` and bind dedicated slots. Do not mix two fetch producers for one answer.
+Native interpolation displays escaped text, not Markdown. To opt into
+incremental Markdown for a particular field, import `MessageFieldDirective`
+alongside `ChatMaker` and use an empty element such as
+`<div [messageField]="message" path="parts[0].body.text || content"></div>`.
+For a dynamic path use `[path]="fieldPath"` so Angular does not consume any
+braces in the selector. Do not interpolate into a directive-owned host.
+Keep Worker assets and the Angular package on the same revision; their
+internal row-patch protocol is version-specific.

@@ -1,3 +1,4 @@
+import {applyRowPatch} from './row-patches.mjs';
 import '@angular/compiler';
 import { createEnvironmentInjector, runInInjectionContext } from '@angular/core';
 import { ChatMaker, ChatService, RoleDirective, MessageFieldDirective } from '@adsq/chat-maker-angular';
@@ -56,6 +57,9 @@ for (const [mode,protocol] of [['pm','ndjson'],['guarded','sse']]) {
         for (const msg of packet.event==='batch'?packet.data:[packet]) {
           if (msg.event==='stream_error') reject(new Error(msg.data.error));
           if (msg.event==='message_upsert') messages.push(msg.data);
+          if (msg.event==='message_patch') {
+            for (const patch of msg.data) messages.push(applyRowPatch(messages.at(-1),patch));
+          }
           if (msg.event==='stream_ended') resolve(msg.data.streamId);
         }
       });
@@ -67,6 +71,7 @@ for (const [mode,protocol] of [['pm','ndjson'],['guarded','sse']]) {
     assert.equal(await arrived,'one');
     assert.equal(messages.at(-1)?.content,'Zażółć gęślą');
     assert.equal(messages.at(-1)?.id,'msg');
+    assert.equal(messages.at(-1)?.complete,true);
   });
 }
 

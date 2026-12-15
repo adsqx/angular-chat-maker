@@ -1,3 +1,4 @@
+import { RowBatcher } from './row-batcher';
 import {
   ChatEngine, FieldCodec, fieldText, pickPath, readFrames, rowKey,
   type ChatEngineOptions, type ChatRow, type FieldPatch,
@@ -37,6 +38,10 @@ export class ChatMakerWorker {
   private activeStreams=new Map<string,AbortController>();
 
   private revision=0;
+  private rows = new RowBatcher(
+    row => this.emitEvent('message_upsert',row),
+    patches => this.emitEvent('message_patch',patches),
+  );
 
   // Ordered, backpressured event queue (worker -> main).
   private emitChain: Promise<void> = Promise.resolve();
@@ -112,14 +117,16 @@ export class ChatMakerWorker {
         controller.signal,value=>{if(current())this.process(value,touched);},()=>!current());
       if(current())for(const row of touched.values()){
         const completed=this.engine.finish(row);
-        if(completed)this.publish(completed,true,true);
+        if(completed)this.publish(completed,true);
       }
     }catch(error){
       if(current()){
+        this.rows.flush();
         this.emitEvent('stream_error',{streamId,error:error instanceof Error?error.message:"Błąd odczytu strumienia."});
       }
     }finally{
       if(this.activeStreams.get(streamId)===controller){
+        this.rows.flush();
         this.activeStreams.delete(streamId);
         this.emitEvent('stream_ended',{streamId});
       }
@@ -131,6 +138,10 @@ export class ChatMakerWorker {
     if(!controller)return;
     this.activeStreams.delete(streamId);
     controller.abort();
+    // A sole cancelled producer must not leave a timer able to emit after
+    // the cancellation barrier. A shared stream still owns its other rows.
+    if (!this.activeStreams.size) this.rows.reset();
+    else this.rows.flush();
     if(notify){
       this.emitEvent('stream_stopped',{streamId,reason:'aborted'});
       this.emitEvent('stream_ended',{streamId});
@@ -142,6 +153,8 @@ export class ChatMakerWorker {
 
   private applyConfig(cfg:ChatEngineOptions){
     if(!cfg||typeof cfg!=='object')return;
+    this.rows.flush();
+    if (!!cfg.splitOnRoleChange !== !!this.config.splitOnRoleChange) this.rows.reset();
     const history=this.engine.getMessages();
     this.config={...cfg};
     this.engine=new ChatEngine(this.config);
@@ -149,6 +162,7 @@ export class ChatMakerWorker {
   }
   private reset() {
     this.revision++;
+    this.rows.reset();
     this.stopAllStreams(false);
     this.engine.reset();
     for(const sub of this.subs.values())this.emitPatch(sub,sub.codec.reset());
@@ -164,13 +178,13 @@ export class ChatMakerWorker {
   }
   private unregisterField(data:Registration){if(data?.id)this.subs.delete(this.key(data));}
   private process(input:unknown,touched?:Map<string,ChatRow>){
-    this.engine.feed(input,({row,created,complete})=>{
+    this.engine.feed(input,({row,complete})=>{
       touched?.set(rowKey(row.id,row.role,!!this.config.splitOnRoleChange),row);
-      this.publish(row,complete,created||complete);
+      this.publish(row,complete);
     });
   }
-  private publish(row:ChatRow,complete:boolean,upsert:boolean){
-    if(upsert)this.emitEvent('message_upsert',row);
+  private publish(row:ChatRow,complete:boolean){
+    this.rows.publish(row,!!this.config.splitOnRoleChange,complete);
     for(const sub of this.subs.values()){
       if(sub.id!==row.id||this.config.splitOnRoleChange&&sub.role!==undefined&&sub.role!==row.role)continue;
       this.write(sub,row,complete);
@@ -178,8 +192,7 @@ export class ChatMakerWorker {
   }
   private write(sub:Subscription,row:Record<string,unknown>,complete:boolean){
     const value=pickPath(row,sub.path);
-    if(value!=null)this.emitPatch(sub,sub.codec.write(fieldText(value,true),'snapshot',complete));
-    else if(complete)this.emitPatch(sub,sub.codec.finish());
+    this.emitPatch(sub,sub.codec.write(fieldText(value ?? '',true),'snapshot',complete));
   }
   private emitPatch({id,path,role,slot}:Registration,patch:FieldPatch){
     if(patch.ops.length||patch.reset||patch.complete)this.emitEvent('field_delta',{id,path,role,slot,...patch});

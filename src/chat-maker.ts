@@ -3,6 +3,8 @@ import { inject, untracked, Component, Directive, signal, input, effect, ChangeD
 import { Subscription } from 'rxjs';
 import { NgTemplateOutlet } from '@angular/common';
 import { ChatService } from './chat-maker.service';
+import { MessageFieldDirective } from './message-field';
+import { DEFAULT_MESSAGE_PATH } from '@adsq/chat-maker-core';
 import { pickPath, ChatEngine, rowKey } from '@adsq/chat-maker-core/runtime';
 import { ChatWorkerService, StreamConfig } from './chat-worker.service';
 
@@ -15,7 +17,7 @@ export class RoleDirective {
 
 @Component({
   selector: 'chat-maker',
-  imports: [NgTemplateOutlet],
+  imports: [NgTemplateOutlet, MessageFieldDirective],
   templateUrl: './chat-maker.html',
   styleUrl: './chat-maker.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -64,7 +66,8 @@ export class ChatMaker implements OnDestroy {
     return pickPath(msg, idKey) ?? msg?.id ?? msg?.message_id ?? _;
   };
 
-  @ContentChild(TemplateRef) template!: TemplateRef<any>;
+  @ContentChild(TemplateRef) template?: TemplateRef<any>;
+  protected readonly defaultMessagePath = DEFAULT_MESSAGE_PATH;
 
   private chunksSub: Subscription | null = null;
   private workerMsgSub: Subscription | null = null;
@@ -73,51 +76,39 @@ export class ChatMaker implements OnDestroy {
 
 
   constructor(private workerService: ChatWorkerService) {
-    // Merge external messages - tylko nowe wiadomości są dodawane
+    // History is additive across different IDs, but a replacement with
+    // the same identity is a snapshot: removed fields must disappear.
     effect(() => {
       const ext = this.externalMessages();
-      if (ext === null || ext === undefined) return;
-      if (!Array.isArray(ext)) {
+      if (ext == null || ext === this.lastExternalRef) return;
+      this.lastExternalRef = ext;
+      if (!Array.isArray(ext) || !ext.length) {
+        this.clearQueue();
+        this.engine.reset();
         this.messages.set([]);
         this.idIndexMap.clear();
-        this.lastExternalRef = null;
+        untracked(() => this.workerService.reset());
         return;
       }
 
-      // Skip jeśli ta sama referencja
-      if (ext === this.lastExternalRef) return;
-      this.lastExternalRef = ext;
-
-      // FIX: If external is empty array (e.g. session cleared), clear local messages
-      if (ext.length === 0) {
-          this.clearQueue();
-          this.engine.reset();
-          this.messages.set([]);
-          this.idIndexMap.clear();
-          // Also reset worker state to ensure clean slate for new session
-          if (this.workerService.isActive()) {
-              this.workerService.reset();
-          }
-          return;
+      const split = this.splitOnRoleChange();
+      const merged = untracked(() => this.messages()).slice();
+      this.rebuildIndexMap(merged);
+      for (const row of ext) {
+        const key = row?.id == null ? undefined : rowKey(String(row.id), row.role, split);
+        if (key !== undefined) {
+          this.upsertQueue.delete(key);
+          this.workerService.restoreRow(key);
+        }
+        const index = key === undefined ? undefined : this.idIndexMap.get(key);
+        if (index !== undefined) merged[index] = row;
+        else {
+          if (key !== undefined) this.idIndexMap.set(key, merged.length);
+          merged.push(row);
+        }
       }
-
-      // Merge: zachowaj istniejące wiadomości, dodaj nowe z external
-      const current = this.messages();
-      const currentIds = new Set(current.map(m => m?.id).filter(Boolean));
-
-      // Znajdź nowe wiadomości z external których nie ma w current
-      const newFromExternal = ext.filter(m => m?.id && !currentIds.has(m.id));
-
-      if (newFromExternal.length > 0 || current.length === 0) {
-        // Jeśli current pusty - użyj external jako bazy
-        // Jeśli są nowe - dodaj je
-        const merged = current.length === 0
-          ? [...ext]
-          : [...current, ...newFromExternal];
-        this.engine.setMessages(merged);
-        this.messages.set(merged);
-        this.rebuildIndexMap(merged);
-      }
+      this.engine.setMessages(merged);
+      this.messages.set(merged);
     });
 
     // Switch between worker-mode and main-thread mode based on input + capability.
