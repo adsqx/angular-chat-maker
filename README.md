@@ -2,16 +2,27 @@
 
 Standalone Angular 20.3 components and stream controllers. Your application owns the template, endpoint and conversation history. The shared [Chat Maker Core](https://github.com/adsqx/chat-maker-core) supplies the parsers, frame handling and incremental DOM renderer. The adapter does not include an application, a model provider or server credentials.
 
-## Install from Git
+## Install from npm
 
-Use a project with Angular Core and Common 20.3.x and RxJS 7.8.2. Install both packages at the application root; replace ANGULAR_COMMIT with a reviewed revision of this repository. Git installs build from source via the prepare script. This does not assume either package is on the npm registry.
+Use a project with Angular Core and Common 20.3.x (peer range `>=20.3.0 <21`) and RxJS 7.8.2 (peer range `^7.8.2`). Use a Node version supported by Angular; builds were tested on Node 24.
+
+Install one copy of Core alongside [@adsq/chat-maker-angular](https://www.npmjs.com/package/@adsq/chat-maker-angular) at the application root:
 
 ```sh
-npm install 'git+https://github.com/adsqx/chat-maker-core.git#347218046a31e3804fa44f1ed6fe48f1449abf6f' \
-            'git+https://github.com/adsqx/angular-chat-maker.git#ANGULAR_COMMIT'
+npm install @adsq/chat-maker-core@0.0.0-stream.13 @adsq/chat-maker-angular@0.0.0-stream.13
 ```
 
-Core 0.0.0-stream.13, Angular and RxJS are peers. The application supplies one compatible copy of each. Use an Angular-compatible Node version (tested on Node 24), npm and Git. Allow the builds of the packages you trust.
+The `next` dist-tag tracks the preview release for both packages. Use matching Core and adapter versions; pin the exact version for reproducible installs.
+
+## Install from Git (source alternative)
+
+Replace `CORE_SHA` and `ADAPTER_SHA` with reviewed commits. Use the Core revision pinned in this adapter's `package.json` for the chosen adapter commit.
+
+```sh
+npm install 'git+https://github.com/adsqx/chat-maker-core.git#CORE_SHA' 'git+https://github.com/adsqx/angular-chat-maker.git#ADAPTER_SHA'
+```
+
+Git installs build via `prepare`; allow lifecycle scripts only for revisions you trust. For a source checkout, use an Angular-compatible Node version, then run `npm ci`, `npm test` and `npm pack`.
 
 ## Built-in message body
 
