@@ -50,7 +50,7 @@ for (const [mode,protocol] of [['pm','ndjson'],['guarded','sse']]) {
     const row = (label,hot) => ({id:'m',role:'assistant',items:[{index:0,deep:{label}}],flags:{hot}});
     const request = once(server,'request');
     const first = once(worker,'message');
-    worker.postMessage({type:'config',payload:{idField:'id',splitOnRoleChange:true}});
+    worker.postMessage({type:'config',payload:{idField:'id',splitOnRoleChange:true,fieldModes:{'meta.label':'snapshot'}}});
     worker.postMessage({type:'start_stream',payload:{
       url:'http://127.0.0.1:'+server.address().port+'/',method:'GET',protocol,streamId:'live'
     }});
@@ -58,11 +58,11 @@ for (const [mode,protocol] of [['pm','ndjson'],['guarded','sse']]) {
     const [,res] = await request;
     res.setHeader('content-type',protocol==='sse'?'text/event-stream':'application/x-ndjson');
     const initial = once(worker,'message');
-    res.write(frame({...row('a',false),stable:'k'.repeat(8192)}));
+    res.write(frame({...row('a',false),meta:{label:'w'},status:'searching',results:['a','b'],stable:'k'.repeat(8192)}));
     const [opening] = await initial;
     assert.equal(opening.event,'message_upsert');
     const middle = once(worker,'message');
-    res.write(frame(row('b',true)).repeat(24));
+    res.write(frame({...row('b',true),meta:{label:'x'},status:'found',results:['a']}).repeat(24));
     const [packet] = await middle;
     assert.equal(res.writableEnded,false);
     assert.equal(packet.event,'message_patch');
@@ -71,6 +71,9 @@ for (const [mode,protocol] of [['pm','ndjson'],['guarded','sse']]) {
     const interim = applyRowPatch(opening.data,packet.data[0]);
     assert.equal(interim.items[0].deep.label,'a'+'b'.repeat(24));
     assert.equal(interim.flags.hot,true);
+    assert.equal(interim.meta.label,'x');
+    assert.equal(interim.status,'found');
+    assert.deepEqual(interim.results,['a']);
     assert.ok(!interim.complete);
     const done = new Promise((resolve,reject)=>{
       let latest = interim;
@@ -81,9 +84,12 @@ for (const [mode,protocol] of [['pm','ndjson'],['guarded','sse']]) {
         if(message.event==='message_upsert') reject(new Error('Unexpected full retransmission'));
       });
     });
-    res.end(frame(row('c',false)));
+    res.end(frame({...row('c',false),meta:null,status:null}));
     const last = await done;
     assert.equal(last.complete,true);
+    assert.equal(last.meta,null);
+    assert.equal(last.status,null);
+    assert.deepEqual(last.results,['a']);
     assert.equal(last.stable,opening.data.stable);
     assert.equal(last.items[0].deep.label,'a'+'b'.repeat(24)+'c');
   });

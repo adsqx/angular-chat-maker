@@ -5,7 +5,7 @@ import { Subscription } from 'rxjs';
 import { NgTemplateOutlet } from '@angular/common';
 import { ChatService } from './chat-maker.service';
 import { MessageFieldDirective } from './message-field';
-import { DEFAULT_MESSAGE_PATH } from '@adsq/chat-maker-core';
+import { DEFAULT_MESSAGE_PATH, type FieldModes } from '@adsq/chat-maker-core';
 import { pickPath, ChatEngine, rowKey } from '@adsq/chat-maker-core/runtime';
 import { ChatWorkerService, StreamConfig } from './chat-worker.service';
 
@@ -30,6 +30,7 @@ export class ChatMaker implements OnDestroy {
   readonly chatService = inject(ChatService).openChannel();
   readonly channel = input<ChatService|null>(null);
   readonly contentMode = input<'delta'|'snapshot'>('delta');
+  readonly fieldModes = input<FieldModes>();
   private engine=new ChatEngine();
   private connected?:ChatService;
   private frame:number|undefined;
@@ -128,6 +129,7 @@ export class ChatMaker implements OnDestroy {
         contentField: this.contentField(),
         splitOnRoleChange: this.splitOnRoleChange(),
         contentMode:this.contentMode(),
+        fieldModes:this.fieldModes(),
       };
       this.engine=new ChatEngine(options);
       this.engine.setMessages(untracked(()=>this.messages()));

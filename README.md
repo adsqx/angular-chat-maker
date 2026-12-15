@@ -7,11 +7,11 @@ Standalone Angular 20.3 components and stream controllers. Your application owns
 Use a project with Angular Core and Common 20.3.x and RxJS 7.8.2. Install both packages at the application root; replace ANGULAR_COMMIT with a reviewed revision of this repository. Git installs build from source via the prepare script. This does not assume either package is on the npm registry.
 
 ```sh
-npm install 'git+https://github.com/adsqx/chat-maker-core.git#133421ec74cfea2bbe41b5127271d478c73c7ddf' \
+npm install 'git+https://github.com/adsqx/chat-maker-core.git#347218046a31e3804fa44f1ed6fe48f1449abf6f' \
             'git+https://github.com/adsqx/angular-chat-maker.git#ANGULAR_COMMIT'
 ```
 
-Core 0.0.0-stream.12, Angular and RxJS are peers. The application supplies one compatible copy of each. Use an Angular-compatible Node version (tested on Node 24), npm and Git. Allow the builds of the packages you trust.
+Core 0.0.0-stream.13, Angular and RxJS are peers. The application supplies one compatible copy of each. Use an Angular-compatible Node version (tested on Node 24), npm and Git. Allow the builds of the packages you trust.
 
 ## Built-in message body
 
@@ -139,3 +139,20 @@ For a dynamic path use `[path]="fieldPath"` so Angular does not consume any
 braces in the selector. Do not interpolate into a directive-owned host.
 Keep Worker assets and the Angular package on the same revision; their
 internal row-patch protocol is version-specific.
+
+## Field updates (stream.13)
+
+Configure a stable `fieldModes` map when creating ChatMaker. Use exact provider paths,
+for example `{ 'tool.matches': 'snapshot', 'meta.label': 'snapshot', 'content': 'delta' }`.
+When using a stream controller, pass the map in its `start` request instead.
+Unspecified text appends, including repeated tokens; status and results replace by
+default. Absent fields are preserved, explicit null clears the branch, and an
+explicit snapshot of a list replaces it (including an empty list).
+
+For a template stream, `bind({ host, path: 'status', when: value => value !== 'idle' })`
+gates the selected value before any trusted select/render callbacks. The predicate
+executes only in the host, not in the Worker. Only select data the host may receive:
+even a hidden value is available to the predicate. Keep the Worker assets and
+the core package at the same revision.
+
+Use the Angular input `[fieldModes]="fieldModes"` for projected rows, including Worker transports.
