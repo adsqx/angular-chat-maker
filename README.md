@@ -7,11 +7,11 @@ Standalone Angular 20.3 components and stream controllers. Your application owns
 Use a project with Angular Core and Common 20.3.x and RxJS 7.8.2. Install both packages at the application root; replace ANGULAR_COMMIT with a reviewed revision of this repository. Git installs build from source via the prepare script. This does not assume either package is on the npm registry.
 
 ```sh
-npm install 'git+https://github.com/adsqx/chat-maker-core.git#ba6c49b1204f32d519309cb23210a271b78188a8' \
+npm install 'git+https://github.com/adsqx/chat-maker-core.git#235374e079e16e6086803ef0ad5a4fd17012de55' \
             'git+https://github.com/adsqx/angular-chat-maker.git#ANGULAR_COMMIT'
 ```
 
-Core 0.0.0-stream.10, Angular and RxJS are peers. The application supplies one compatible copy of each. Use an Angular-compatible Node version (tested on Node 24), npm and Git. Allow the builds of the packages you trust.
+Core 0.0.0-stream.11, Angular and RxJS are peers. The application supplies one compatible copy of each. Use an Angular-compatible Node version (tested on Node 24), npm and Git. Allow the builds of the packages you trust.
 
 ## Project a message template
 
@@ -45,7 +45,7 @@ export class AnswerList {
 
 Send deltas with the same string ID to update a message. Use distinct IDs for different messages. Bind a new array to `[allMessages]` to merge history, or an empty array to clear the list. Use developer-controlled field paths and one empty host per field. Do not assign provider HTML directly to the DOM.
 
-The compatibility API (`ChatService.addChunk` or `chunks(value)`) broadcasts to **all** subscribed lists in the same JavaScript realm. For isolated conversations use the controllers below. The default projected list subscribes to chunks on the main thread and does not create a Worker. The list's `streamConfig` input is for Worker fetch only: enable `[useWorker]="true"`, set a transport, and bind a stable config such as `{url: '/api/chat', method: 'GET', protocol: 'ndjson'}`. Without a config it forwards service chunks instead. If Worker startup is unsupported the list subscribes to service chunks; it does not replay a failed request on the main thread.
+Chats are isolated per mounted list. For two simultaneous lists, create two channels with `inject(ChatService).openChannel()`, pass one per list via `[channel]`, and call `channel.addChunk(value)` or `chunks(value,channel)`. Close caller-owned channels on teardown. An ambiguous untargeted write returns false instead of broadcasting. See [migration and isolation](docs/ISOLATION.md). The default projected list subscribes to chunks on the main thread and does not create a Worker. The list's `streamConfig` input is for Worker fetch only: enable `[useWorker]="true"`, set a transport, and bind a stable config such as `{url: '/api/chat', method: 'GET', protocol: 'ndjson'}`. Without a config it forwards service chunks instead. If Worker startup is unsupported the list subscribes to service chunks; it does not replay a failed request on the main thread.
 
 ### Projected list transports
 
@@ -85,3 +85,10 @@ For multiple template slots use `injectTemplateStream(options)`, then `bind({ ho
 ## Development
 
 Run `npm install` and `npm test` from the repository root. Tests build the Angular package and Workers, check declarations and injection lifetime, exercise NDJSON and SSE with a local HTTP server, and verify shared queue wraparound with Worker threads. They do not contact an external provider. Run `npm pack` to create the distributable archive.
+
+
+## One default renderer
+
+Both MessageField and /stream use Chat Maker Core's FieldCodec and SafeDomOps. The framework owns the surrounding template. Pass a path such as `key.key2.key3`, `{{key.key2.key3}}` or `{{items[0].label || title}}`; only data paths are accepted, not executable expressions. Changing the selected path resets that field. Use the same ID for successive fragments. Identical adjacent text deltas append twice; set contentMode to snapshot when each incoming value replaces the preceding field. A correction does not rebuild surrounding rows. Restored records should include complete: true if no more text is expected. Host render callbacks remain the application's responsibility.
+
+In Angular templates bind a path variable using `[path]="fieldPath"` so Angular does not consume any braces in the selector. A native interpolation such as `{{message.key.key2.key3}}` reads the host record, not an incremental field subscription. The projected-list Worker sends whole host records on creation and completion for compatibility with arbitrary templates; it sends field operations between them. Use `[messageField]` for live field updates inside those templates. For a strict selected-fields-only Worker boundary, use `injectTemplateStream` and bind dedicated slots. Do not mix two fetch producers for one answer.
