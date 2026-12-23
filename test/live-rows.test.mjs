@@ -94,3 +94,38 @@ for (const [mode,protocol] of [['pm','ndjson'],['guarded','sse']]) {
     assert.equal(last.items[0].deep.label,'a'+'b'.repeat(24)+'c');
   });
 }
+
+test('worker reduces a burst into one field patch after restored tool history', {timeout:8000}, async t=>{
+  const worker = new Worker(new URL('./worker-host.mjs',import.meta.url), {
+    workerData: import.meta.resolve('@adsq/chat-maker-angular/chat-maker.pm.worker.mjs')
+  });
+  t.after(()=>worker.terminate());
+  const packets=[];
+  const done=new Promise((resolve,reject)=>{
+    worker.on('error',reject);
+    worker.on('message',packet=>{
+      if(packet.event==='barrier')resolve();
+      else packets.push(packet);
+    });
+  });
+  const send=(type,payload)=>worker.postMessage({type,payload});
+  send('config',{idField:'id'});
+  send('set_messages',[{id:'m',role:'assistant',tool:{arguments:'A',status:'idle'}}]);
+  send('register',{id:'m',path:'tool.arguments',role:'assistant',slot:'args'});
+  send('chunk',Array.from({length:500},(_,index)=>({
+    id:'m',agent:index===499?null:'a',tool:{arguments:'x',status:'running'},complete:index===499
+  })));
+  send('barrier',{generation:1});
+  await done;
+  const patches=packets.filter(packet=>packet.event==='field_delta');
+  // Existing restored text, first update, then one coalesced completion.
+  assert.equal(patches.length,3);
+  assert.equal(patches.at(-1).data.complete,true);
+  const first=packets.find(packet=>packet.event==='message_upsert');
+  const changes=packets.filter(packet=>packet.event==='message_patch');
+  assert.equal(changes.length,1);
+  const result=applyRowPatch(first.data,changes[0].data[0]);
+  assert.equal(result.tool.arguments,'A'+'x'.repeat(500));
+  assert.equal(result.tool.status,'running');
+  assert.equal(result.agent,null);
+});

@@ -134,3 +134,35 @@ test('externally restored host snapshots ignore late network data only for match
   port.emit('stream_ended',{streamId:'id'});
   assert.deepEqual(seen,['m','other']);
 });
+
+test('field updates reach a single mounted sink and detach releases it across transports', t => {
+  const {service,workers,port} = setup(t);
+  const hits=[];
+  for (let i=0;i<256;i++) {
+    service.registerField('m','content','markdown','assistant',String(i),patch=>hits.push([i,patch.complete]));
+  }
+  assert.equal(service.fieldDeltas$.observed,false);
+  const patch={id:'m',role:'assistant',path:'content',slot:'123',complete:true,ops:[]};
+  port.emit('field_delta',patch);
+  service.start({},'postmessage-guarded');
+  workers[1].emit('field_delta',patch);
+  service.unregisterField('m','content','assistant','123');
+  workers[1].emit('field_delta',patch);
+  assert.deepEqual(hits,[[123,true],[123,true]]);
+});
+
+test('isolated browsers without Atomics.waitAsync use a message port without polling', t=>{
+  const {service,workers}=setup(t);
+  const wait=Atomics.waitAsync;
+  const prior=Object.getOwnPropertyDescriptor(globalThis,'crossOriginIsolated');
+  t.after(()=>{
+    Atomics.waitAsync=wait;
+    if(prior)Object.defineProperty(globalThis,'crossOriginIsolated',prior);
+    else delete globalThis.crossOriginIsolated;
+  });
+  Atomics.waitAsync=undefined;
+  Object.defineProperty(globalThis,'crossOriginIsolated',{value:true,configurable:true});
+  assert.equal(service.start({},'ring'),true);
+  service.sendChunk({id:'m'});
+  assert.equal(workers.at(-1).commands.at(-1).type,'chunk');
+});

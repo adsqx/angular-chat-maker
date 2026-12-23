@@ -1,3 +1,4 @@
+/// <reference lib="es2024.sharedmemory" />
 /**
  * Message-oriented single-producer/single-consumer ring buffer.
  * Layout:
@@ -11,10 +12,6 @@
 
 const HEADER_BYTES = 8;
 const LEN_BYTES = 4;
-
-function hasWaitAsync(): boolean {
-  return typeof (Atomics as any).waitAsync === 'function';
-}
 
 function readU32(data: Uint8Array, offset: number): number {
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -64,12 +61,8 @@ export class SharedMessageRingBufferWriter {
         return;
       }
 
-      if (hasWaitAsync()) {
-        const wr = (Atomics as any).waitAsync(this.counters, this.READ_INDEX, readPos);
-        if (wr.async) await wr.value;
-      } else {
-        await new Promise(r => setTimeout(r, 0));
-      }
+      const wait = Atomics.waitAsync(this.counters, this.READ_INDEX, readPos);
+      if (wait.async) await wait.value;
     }
   }
 
@@ -117,12 +110,8 @@ export class SharedMessageRingBufferReader {
       const readPos = Atomics.load(this.counters, this.READ_INDEX);
 
       if (writePos === readPos) {
-        if (hasWaitAsync()) {
-          const wr = (Atomics as any).waitAsync(this.counters, this.WRITE_INDEX, writePos);
-          if (wr.async) await wr.value;
-        } else {
-          await new Promise(r => setTimeout(r, 0));
-        }
+        const wait = Atomics.waitAsync(this.counters, this.WRITE_INDEX, writePos);
+        if (wait.async) await wait.value;
         continue;
       }
 

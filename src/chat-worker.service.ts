@@ -1,17 +1,10 @@
 import { Injectable, signal } from '@angular/core';
 import { Subject } from 'rxjs';
 import { SharedMessageRingBufferReader, SharedMessageRingBufferWriter } from './ring';
-import { type FieldModes, rowKey, type ChatRow, type FieldPatch } from '@adsq/chat-maker-core/runtime';
+import { type ChatEngineOptions, rowKey, type ChatRow, type FieldPatch } from '@adsq/chat-maker-core/runtime';
 import { applyRowPatch, type RowPatch } from './row-patches';
 
-export type WorkerConfig = {
-  idField?: string | null;
-  roleField?: string | null;
-  contentField?: string | null;
-  splitOnRoleChange?: boolean;
-  contentMode?: 'delta' | 'snapshot';
-  fieldModes?: FieldModes;
-};
+export type WorkerConfig = ChatEngineOptions;
 
 export type FieldDeltaEvent = FieldPatch & {
   id: string;
@@ -24,7 +17,7 @@ export type StreamConfig = {
   url: string;
   method?: 'GET' | 'POST';
   headers?: Record<string, string>;
-  body?: any;
+  body?: unknown;
   streamId?: string;
   protocol?: 'ndjson' | 'sse';
 };
@@ -52,6 +45,7 @@ export class ChatWorkerService {
   private readonly registered = new Map<string, {
     id: string; path: string; role?: string; slot?: string; type: string;
   }>();
+  private readonly sinks = new Map<string, (event: FieldDeltaEvent) => void>();
   private readonly streams = new Set<string>();
   private sequence = 0;
   private waiting = 0;
@@ -81,7 +75,12 @@ export class ChatWorkerService {
     return this.active();
   }
 
-  start(config: WorkerConfig, transport: 'ring' | 'postmessage' | 'postmessage-guarded' = 'ring'): boolean {
+  start(config: WorkerConfig, transport: 'ring' | 'postmessage' | 'postmessage-guarded' = 'ring', history?: readonly object[]): boolean {
+    // A structured-clone port keeps the worker available on browsers without
+    // asynchronous atomic waits. Never poll an idle queue with zero-delay timers.
+    if (transport === 'ring' && this.canUseWorker() && typeof Atomics.waitAsync !== 'function') {
+      transport = 'postmessage';
+    }
     if (this.split !== !!config.splitOnRoleChange) this.rows.clear();
     this.split = !!config.splitOnRoleChange;
     if (this.pmWorker) {
@@ -92,7 +91,9 @@ export class ChatWorkerService {
       // A transport change can leave Angular's active signal true by the
       // next render pass. Re-register mounted slots on the new worker now.
       const fields = [...this.registered];
+      const sinks = [...this.sinks];
       this.stop();
+      for (const [key,sink] of sinks) this.sinks.set(key,sink);
       for (const [key,field] of fields) this.registered.set(key,field);
     }
     this.transport = transport;
@@ -105,6 +106,7 @@ export class ChatWorkerService {
     this.ready = false;
     this.sendCommand('reset', null);
     this.sendCommand('config', config);
+    if (history?.length) this.setMessages(history);
     for (const field of this.registered.values()) this.sendCommand('register', field);
     if (!this.pmWorker) return false;
     this.ready = true;
@@ -197,6 +199,11 @@ export class ChatWorkerService {
     if (this.streams.size) this.restored.add(key);
   }
 
+  private deliverField(key: string, patch: FieldDeltaEvent): void {
+    this.sinks.get(key)?.(patch);
+    if (this.fieldDeltas$.observed) this.fieldDeltas$.next(patch);
+  }
+
   private handleWorkerEvent(event: { type: string; payload?: any }) {
     if (event.type === 'barrier') {
       const {streamId,generation} = event.payload;
@@ -210,7 +217,8 @@ export class ChatWorkerService {
       case 'field_delta':
         const {id,path,role,slot} = event.payload;
         if (this.restored.has(rowKey(id,role,this.split))) return;
-        if (this.registered.has(JSON.stringify([id,path,role,slot]))) this.fieldDeltas$.next(event.payload);
+        const fieldKey = JSON.stringify([id,path,role,slot]);
+        if (this.registered.has(fieldKey)) this.deliverField(fieldKey,event.payload);
         break;
       case 'message_upsert': {
         const row: ChatRow = event.payload;
@@ -255,6 +263,7 @@ export class ChatWorkerService {
     this.ready = false;
     this.pendingChunks.length = 0;
     this.registered.clear();
+    this.sinks.clear();
     this.rows.clear();
     this.streams.clear();
     this.restored.clear();
@@ -288,7 +297,12 @@ export class ChatWorkerService {
       .catch(() => { if (!ring.signal.aborted) this.handleWorkerError(); });
   }
 
-  sendChunk(chunk: any): void {
+  setMessages(history: readonly object[]): void {
+    this.rows.clear();
+    this.sendCommand('set_messages',history);
+  }
+
+  sendChunk(chunk: unknown): void {
     if (!this.active()) return;
     if (!this.ready) {
       this.pendingChunks.push(chunk);
@@ -298,18 +312,21 @@ export class ChatWorkerService {
   }
 
   registerField(id: string, path: string, type: 'markdown' | 'text' | 'code' | 'json' = 'markdown',
-                role?: string, slot?: string): void {
+                role?: string, slot?: string, sink?: (event: FieldDeltaEvent) => void): void {
     if (!this.active()) return;
     const key = JSON.stringify([id,path,role,slot]);
     if (this.registered.has(key)) return;
     const field = {id,path,type,role,slot};
     this.registered.set(key, field);
+    if (sink) this.sinks.set(key,sink);
     this.sendCommand('register', field);
   }
 
   unregisterField(id: string, path: string, role?: string, slot?: string): void {
     if (!this.active()) return;
-    if (this.registered.delete(JSON.stringify([id,path,role,slot]))) {
+    const key = JSON.stringify([id,path,role,slot]);
+    if (this.registered.delete(key)) {
+      this.sinks.delete(key);
       this.sendCommand('unregister', {id,path,role,slot});
     }
   }
@@ -374,8 +391,8 @@ export class ChatWorkerService {
     this.fence();
     // The pre-barrier reset events emitted by the worker are intentionally
     // dropped with older packets, so reset each mounted slot locally now.
-    for (const {id,path,role,slot} of [...this.registered.values()]) {
-      this.fieldDeltas$.next({id,path,role,slot,ops:[],reset:true});
+    for (const [key,{id,path,role,slot}] of [...this.registered]) {
+      this.deliverField(key,{id,path,role,slot,ops:[],reset:true});
     }
     for (const streamId of ids) this.streamStopped$.next({streamId});
   }

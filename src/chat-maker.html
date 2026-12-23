@@ -1,10 +1,3 @@
-@for(message of viewMessages(); track $index) {
-  <div class="chat-message" [attr.data-message-id]="trackById($index, message)" [attr.data-role]="roleValue(message)">
-    @if (template) {
-      <ng-container *ngTemplateOutlet="template; context: {$implicit: message}"></ng-container>
-    } @else {
-      <div class="chat-answer" role="article" [attr.aria-label]="roleValue(message) || null"
-           [messageField]="message" [path]="contentField() || defaultMessagePath"></div>
-    }
-  </div>
+@for (message of viewMessages(); track $index) {
+  <div class="chat-message" [chatMakerRow]="message" [list]="this" [index]="$index" [template]="template"></div>
 }

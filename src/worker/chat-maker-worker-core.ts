@@ -4,8 +4,8 @@ import {
   type ChatEngineOptions, type ChatRow, type FieldPatch,
 } from '@adsq/chat-maker-core/runtime';
 
-type Subscription = {id:string;path:string;role?:string;slot?:string;codec:FieldCodec};
-type Registration = Omit<Subscription,'codec'>;
+type Subscription = {id:string;path:string;role?:string;slot?:string;codec:FieldCodec;value?:unknown;complete?:boolean};
+type Registration = Pick<Subscription,'id'|'path'|'role'|'slot'>;
 
 type StreamConfig = {
   url: string;
@@ -34,13 +34,14 @@ function uuid(): string {
 export class ChatMakerWorker {
   private config:ChatEngineOptions={};
   private engine=new ChatEngine();
-  private subs=new Map<string,Subscription>();
+  private subs=new Map<string,Map<string,Subscription>>();
   private activeStreams=new Map<string,AbortController>();
 
   private revision=0;
   private rows = new RowBatcher(
     row => this.emitEvent('message_upsert',row),
     patches => this.emitEvent('message_patch',patches),
+    row => this.renderFields(row),
   );
 
   // Ordered, backpressured event queue (worker -> main).
@@ -70,6 +71,10 @@ export class ChatMakerWorker {
         break;
       case 'reset':
         this.reset();
+        break;
+      case 'set_messages':
+        this.rows.reset();
+        this.engine.setMessages(data);
         break;
       case 'chunk':
         this.process(data);
@@ -165,33 +170,53 @@ export class ChatMakerWorker {
     this.rows.reset();
     this.stopAllStreams(false);
     this.engine.reset();
-    for(const sub of this.subs.values())this.emitPatch(sub,sub.codec.reset());
+    for(const fields of this.subs.values())for(const sub of fields.values()){
+      sub.value=undefined;
+      sub.complete=undefined;
+      this.emitPatch(sub,sub.codec.reset());
+    }
   }
   private key({id,path,role,slot}:Registration){return JSON.stringify([id,path,role,slot]);}
   private registerField(data:Registration){
-    if(!data?.id||!data.path||this.subs.has(this.key(data)))return;
+    if(!data?.id||!data.path)return;
     const {id,path,role,slot}=data;
     const sub={id,path,role,slot,codec:new FieldCodec()};
-    this.subs.set(this.key(data),sub);
+    let fields=this.subs.get(id);
+    if(!fields)this.subs.set(id,fields=new Map());
+    const key=this.key(data);
+    if(fields.has(key))return;
+    fields.set(key,sub);
     const prior=this.engine.find(id,role);
     if(prior)this.write(sub,prior,!!prior.complete);
   }
-  private unregisterField(data:Registration){if(data?.id)this.subs.delete(this.key(data));}
+  private unregisterField(data:Registration){
+    const fields=this.subs.get(data?.id);
+    if(!fields)return;
+    fields.delete(this.key(data));
+    if(!fields.size)this.subs.delete(data.id);
+  }
   private process(input:unknown,touched?:Map<string,ChatRow>){
-    this.engine.feed(input,({row,complete})=>{
+    this.engine.feedChanges(input,({row,complete})=>{
       touched?.set(rowKey(row.id,row.role,!!this.config.splitOnRoleChange),row);
       this.publish(row,complete);
     });
   }
   private publish(row:ChatRow,complete:boolean){
     this.rows.publish(row,!!this.config.splitOnRoleChange,complete);
-    for(const sub of this.subs.values()){
-      if(sub.id!==row.id||this.config.splitOnRoleChange&&sub.role!==undefined&&sub.role!==row.role)continue;
-      this.write(sub,row,complete);
+  }
+  private renderFields(row:ChatRow){
+    const fields=this.subs.get(row.id);
+    if(!fields)return;
+    for(const sub of fields.values()){
+      if(this.config.splitOnRoleChange&&sub.role!==undefined&&sub.role!==row.role)continue;
+      this.write(sub,row,!!row.complete);
     }
   }
   private write(sub:Subscription,row:Record<string,unknown>,complete:boolean){
     const value=pickPath(row,sub.path);
+    if(sub.complete===complete&&Object.is(sub.value,value))return;
+    sub.value=value;
+    sub.complete=complete;
     this.emitPatch(sub,sub.codec.write(fieldText(value ?? '',true),'snapshot',complete));
   }
   private emitPatch({id,path,role,slot}:Registration,patch:FieldPatch){
