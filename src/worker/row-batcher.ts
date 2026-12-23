@@ -11,6 +11,7 @@ export class RowBatcher {
   constructor(
     private initial: (row: ChatRow) => void,
     private send: (patches: RowPatch[]) => void,
+    private render: (row: ChatRow) => void,
   ) {}
 
   publish(row: ChatRow, split: boolean, complete: boolean) {
@@ -18,6 +19,7 @@ export class RowBatcher {
     if (!this.sent.has(key)) {
       this.sent.set(key,row);
       this.initial(row);
+      this.render(row);
       return;
     }
     this.pending.set(key,row);
@@ -31,7 +33,10 @@ export class RowBatcher {
     const patches: RowPatch[] = [];
     for (const [key,row] of this.pending) {
       const patch = projectRow(key,this.sent.get(key)!,row);
-      if (patch) patches.push(patch);
+      if (patch) {
+        patches.push(patch);
+        this.render(row);
+      }
       this.sent.set(key,row);
     }
     this.pending.clear();
