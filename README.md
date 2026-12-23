@@ -9,7 +9,7 @@ Use a project with Angular Core and Common 20.3.x (peer range `>=20.3.0 <21`) an
 Install one copy of Core alongside [@adsq/chat-maker-angular](https://www.npmjs.com/package/@adsq/chat-maker-angular) at the application root:
 
 ```sh
-npm install @adsq/chat-maker-core@0.0.0-stream.13 @adsq/chat-maker-angular@0.0.0-stream.13
+npm install @adsq/chat-maker-core@0.0.0-stream.14 @adsq/chat-maker-angular@0.0.0-stream.14
 ```
 
 The `next` dist-tag tracks the preview release for both packages. Use matching Core and adapter versions; pin the exact version for reproducible installs.
