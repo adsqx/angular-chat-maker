@@ -61,7 +61,7 @@
     "tslib": "^2.8.1"
   },
   "devDependencies": {
-    "@adsq/chat-maker-core": "git+https://github.com/adsqx/chat-maker-core.git#16cf0bab29811f2da06f17ef912613223ae56325",
+    "@adsq/chat-maker-core": "git+https://github.com/adsqx/chat-maker-core.git#4c03c1bce8cacb8d342fa8008feb4d5f062d9c7d",
     "@angular/common": "20.3.26",
     "@angular/core": "20.3.26",
     "@angular/compiler": "20.3.26",
