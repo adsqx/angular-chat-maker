@@ -10,7 +10,7 @@ Install one copy of Core alongside [@adsq/chat-maker-angular](https://www.npmjs.
 npm install @adsq/chat-maker-core@0.0.0-stream.13 @adsq/chat-maker-angular@0.0.0-stream.13
 ```
 
-The source examples below use the `stream.14` Git revision. For the typed template directive and indexed updates, install the adapter and its matching Core from Git.
+The source examples below use the `stream.14` Git revision. It accepts Angular 20.3, 21 and 22 (peer range `>=20.3.0 <23`): the package is built with 20.3.26, and its tests also pass on 21.2.28 and 22.3.4. For the typed template directive and indexed updates, install the adapter and its matching Core from Git.
 
 ## Install this revision from Git
 

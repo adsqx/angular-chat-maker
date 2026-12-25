@@ -1,8 +1,8 @@
 # Angular Chat Maker
 
-Standalone Angular 20.3 components and injectables that show a streaming AI chat: a message list with safe, incrementally rendered Markdown, on [Chat Maker Core](https://github.com/adsqx/chat-maker-core). Bring your own endpoint, input and CSS. Optional Web Worker for fetching and parsing.
+Standalone Angular components (20.3 to 22) and injectables that show a streaming AI chat: a message list with safe, incrementally rendered Markdown, on [Chat Maker Core](https://github.com/adsqx/chat-maker-core). Bring your own endpoint, input and CSS. Optional Web Worker for fetching and parsing.
 
-Requires Angular 20.3.x and RxJS 7.8.2 or newer 7.
+Requires Angular 20.3, 21 or 22 and RxJS 7.8.2 or newer 7. The npm release `stream.13` accepts only 20.3.
 
 ## Install
 

@@ -53,8 +53,8 @@
   },
   "peerDependencies": {
     "@adsq/chat-maker-core": "0.0.0-stream.14",
-    "@angular/common": ">=20.3.0 <21",
-    "@angular/core": ">=20.3.0 <21",
+    "@angular/common": ">=20.3.0 <23",
+    "@angular/core": ">=20.3.0 <23",
     "rxjs": "^7.8.2"
   },
   "dependencies": {
