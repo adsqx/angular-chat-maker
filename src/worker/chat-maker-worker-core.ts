@@ -103,7 +103,7 @@ export class ChatMakerWorker {
 
   private async startStream(config: StreamConfig) {
     if (!config?.url) {
-      this.emitEvent('stream_error', { error: 'Nie podano URL strumienia.', streamId: config?.streamId });
+      this.emitEvent('stream_error', { error: 'Missing stream URL', streamId: config?.streamId });
       return;
     }
     const streamId = config.streamId || uuid();
@@ -127,7 +127,7 @@ export class ChatMakerWorker {
     }catch(error){
       if(current()){
         this.rows.flush();
-        this.emitEvent('stream_error',{streamId,error:error instanceof Error?error.message:"Błąd odczytu strumienia."});
+        this.emitEvent('stream_error',{streamId,error:error instanceof Error?error.message:"Stream read error"});
       }
     }finally{
       if(this.activeStreams.get(streamId)===controller){
