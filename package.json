@@ -7,6 +7,9 @@
     "dist/fesm2022/*.mjs",
     "dist/index.d.ts",
     "dist/stream/index.d.ts",
+    "dist/session/index.d.ts",
+    "dist/trace/index.d.ts",
+    "dist/dom/index.d.ts",
     "README.md",
     "docs/ISOLATION.md",
     "NOTICE.md"
@@ -22,6 +25,18 @@
     "./stream": {
       "types": "./dist/stream/index.d.ts",
       "default": "./dist/fesm2022/adsq-chat-maker-angular-stream.mjs"
+    },
+    "./session": {
+      "types": "./dist/session/index.d.ts",
+      "default": "./dist/fesm2022/adsq-chat-maker-angular-session.mjs"
+    },
+    "./trace": {
+      "types": "./dist/trace/index.d.ts",
+      "default": "./dist/fesm2022/adsq-chat-maker-angular-trace.mjs"
+    },
+    "./dom": {
+      "types": "./dist/dom/index.d.ts",
+      "default": "./dist/fesm2022/adsq-chat-maker-angular-dom.mjs"
     },
     "./chat-maker.worker.mjs": "./dist/fesm2022/chat-maker.worker.mjs",
     "./chat-maker.pm.worker.mjs": "./dist/fesm2022/chat-maker.pm.worker.mjs",
