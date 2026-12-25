@@ -12,7 +12,8 @@
     "dist/dom/index.d.ts",
     "README.md",
     "docs/ISOLATION.md",
-    "NOTICE.md"
+    "NOTICE.md",
+    "docs/guide.md"
   ],
   "sideEffects": [
     "./dist/fesm2022/*.worker.mjs"
